@@ -45,3 +45,4 @@ This is unofficial and not affiliated with xAI or Cursor. Those usage endpoints 
 - Tray icon click: show the window
 - Tray / window **Quit**: exit
 - **Refresh**: fetch usage now (usage auto-refreshes every 5 minutes; the “should be” figure recomputes about every 15 seconds)
+- **Sign in to Grok**: shows up under the usage when the saved Grok login has expired (also in the menu and the tray). It runs the Grok CLI's \`grok login --oauth\` with no console window, opens your browser, and refreshes usage once you finish. The CLI is found on PATH or at \`%USERPROFILE%\.grok\bin\grok.exe\`; set \`GROK_CLI\` to point at it elsewhere. The CLI's output is never read or logged.

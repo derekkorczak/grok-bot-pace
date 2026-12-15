@@ -19,6 +19,7 @@ from PIL import ImageTk
 
 from grok_bot_pace.api import UsageSnapshot, fetch_period_usage, fetch_usage
 from grok_bot_pace.auth import Tokens, app_data_dir, load_tokens, refresh_access_token, save_cached
+from grok_bot_pace.grok_login import needs_login, start_login_async
 from grok_bot_pace.icons import (
     badge_ico_bytes,
     badge_image,
@@ -317,6 +318,8 @@ class PaceApp:
         self._detail_key: object = None
         self._fitted: tuple[int, int] | None = None
         self._refreshing = False
+        self._signing_in = False
+        self._login_shown = False
         self._icon = None
         self._icon_photos: list[ImageTk.PhotoImage] = []
         self._hicons: list[int] = []
@@ -384,8 +387,12 @@ class PaceApp:
         self.details = tk.Frame(pad, bg=BG)
         self.details.pack(fill="x", pady=(10, 6))
 
-        buttons = tk.Frame(pad, bg=BG)
+        self._buttons = tk.Frame(pad, bg=BG)
+        buttons = self._buttons
         buttons.pack(fill="x", pady=(8, 0))
+        self._login_row = tk.Frame(pad, bg=BG)
+        self._login_btn = self._btn(self._login_row, "Sign in to Grok", self.sign_in)
+        self._login_btn.pack(side="left")
         self._btn(buttons, "Refresh", self.refresh_async).pack(side="left")
         self._btn(buttons, "Open Grok Bot", self.open_grok_bot).pack(side="left", padx=(8, 0))
         self._btn(buttons, "Menu", self._show_menu).pack(side="right")
@@ -411,6 +418,7 @@ class PaceApp:
             postcommand=self._sync_menu_checks,
         )
         self.menu.add_command(label="Refresh now", command=self.refresh_async)
+        self.menu.add_command(label="Sign in to Grok", command=self.sign_in)
         self.menu.add_separator()
         self._always_var = tk.BooleanVar(value=bool(self.settings.get("always_on_top", True)))
         self._startup_var = tk.BooleanVar(value=is_startup_enabled())
@@ -524,6 +532,27 @@ class PaceApp:
             return
         os.startfile(str(exe))  # type: ignore[attr-defined]
 
+    def sign_in(self) -> None:
+        if self._signing_in:
+            return
+        self._signing_in = True
+        self.render()
+
+        def done(ok: bool, message: str) -> None:
+            self.root.after(0, lambda: self._on_sign_in(ok, message))
+
+        start_login_async(done)
+
+    def _on_sign_in(self, ok: bool, message: str) -> None:
+        self._signing_in = False
+        if ok:
+            self.error = None
+            self.render()
+            self.refresh_async()
+        else:
+            self.error = message
+            self.render()
+
     def hide_to_tray(self) -> None:
         self.settings["geometry"] = self.root.geometry()
         save_settings(self.settings)
@@ -586,6 +615,7 @@ class PaceApp:
         menu = pystray.Menu(
             pystray.MenuItem("Show", self._tray_show, default=True),
             pystray.MenuItem("Refresh", self._tray_refresh),
+            pystray.MenuItem("Sign in to Grok", self._tray_sign_in),
             pystray.MenuItem("Open Grok Bot", self._tray_open),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Quit", self._tray_quit),
@@ -599,6 +629,10 @@ class PaceApp:
 
     def _tray_refresh(self, *_args) -> None:
         self.root.after(0, self.refresh_async)
+
+    def _tray_sign_in(self, *_args) -> None:
+        self.root.after(0, self.show_window)
+        self.root.after(0, self.sign_in)
 
     def _tray_open(self, *_args) -> None:
         self.root.after(0, self.open_grok_bot)
@@ -710,8 +744,24 @@ class PaceApp:
             self.footer.configure(text=f"Updated {stamp}{extra}")
         else:
             self.footer.configure(text=self.error or "")
+        self._sync_login_row()
         self._sync_icon()
         self._fit_window()
+
+    def _sync_login_row(self) -> None:
+        if self._signing_in:
+            self.footer.configure(text="Finish signing in to Grok in your browser, then this updates on its own.")
+        show = self._signing_in or needs_login(self.error)
+        self._login_btn.configure(
+            text="Waiting for sign-in…" if self._signing_in else "Sign in to Grok",
+            state="disabled" if self._signing_in else "normal",
+        )
+        if show and not self._login_shown:
+            self._login_row.pack(fill="x", pady=(8, 0), before=self._buttons)
+            self._login_shown = True
+        elif not show and self._login_shown:
+            self._login_row.pack_forget()
+            self._login_shown = False
 
     def _render_details(self) -> None:
         pool = self.pool
