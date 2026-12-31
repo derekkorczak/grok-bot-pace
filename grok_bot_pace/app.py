@@ -13,16 +13,20 @@ import winreg
 from pathlib import Path
 from datetime import datetime, timezone
 
+import queue
+
 import tkinter as tk
 from tkinter import font as tkfont
 from PIL import ImageTk
 
+from grok_bot_pace.applog import get_logger, install_tk_exception_logging, setup_logging
 from grok_bot_pace.api import UsageSnapshot, fetch_period_usage, fetch_usage
 from grok_bot_pace.auth import Tokens, app_data_dir, load_tokens, refresh_access_token, save_cached
 from grok_bot_pace.grok_login import needs_login, start_login_async
 from grok_bot_pace.icons import (
     badge_ico_bytes,
     badge_image,
+    badge_color,
     badge_label,
     enable_dpi_awareness,
     image_to_hicon,
@@ -324,8 +328,13 @@ class PaceApp:
         self._icon_photos: list[ImageTk.PhotoImage] = []
         self._hicons: list[int] = []
         self._ico_path = Path(tempfile.gettempdir()) / "grok-bot-pace.ico"
+        self._icon_key: tuple | None = None
+        # Tk is not thread-safe: pystray callbacks and worker threads put UI work
+        # here, and the main thread runs it from _drain_ui_queue.
+        self._ui_queue: queue.Queue = queue.Queue()
 
         self.root = tk.Tk()
+        install_tk_exception_logging(self.root)
         self.root.title("Grok Bot Pace")
         self.root.configure(bg=BG)
         self.root.resizable(False, False)
@@ -338,6 +347,7 @@ class PaceApp:
         self._show_event = _kernel32.CreateEventW(None, False, False, SHOW_EVENT_NAME)
         self.root.after(80, self._after_map)
         self.root.after(200, self.refresh_async)
+        self.root.after(100, self._drain_ui_queue)
         self.root.after(300, self._poll_show_event)
         self.root.after(TICK_MS, self._tick)
         self.root.after(REFRESH_MS, self._auto_refresh)
@@ -539,7 +549,7 @@ class PaceApp:
         self.render()
 
         def done(ok: bool, message: str) -> None:
-            self.root.after(0, lambda: self._on_sign_in(ok, message))
+            self._post_ui(lambda: self._on_sign_in(ok, message))
 
         start_login_async(done)
 
@@ -591,10 +601,35 @@ class PaceApp:
         y = max(top + 8, bottom - height - 16)
         self.root.geometry(f"{width}x{height}+{x}+{y}")
 
+    def _post_ui(self, func) -> None:
+        """Schedule func to run on the Tk main thread. Safe to call from any thread."""
+        self._ui_queue.put(func)
+
+    def _drain_ui_queue(self) -> None:
+        try:
+            while True:
+                try:
+                    func = self._ui_queue.get_nowait()
+                except queue.Empty:
+                    break
+                try:
+                    func()
+                except Exception:
+                    get_logger().exception("UI callback failed")
+        finally:
+            try:
+                self.root.after(100, self._drain_ui_queue)
+            except tk.TclError:
+                pass
+
     def _poll_show_event(self) -> None:
-        if _kernel32.WaitForSingleObject(self._show_event, 0) == 0:
-            self.show_window()
-        self.root.after(300, self._poll_show_event)
+        try:
+            if _kernel32.WaitForSingleObject(self._show_event, 0) == 0:
+                self.show_window()
+        except Exception:
+            get_logger().exception("Show-event poll failed")
+        finally:
+            self.root.after(300, self._poll_show_event)
 
     def quit(self, *_args) -> None:
         self.settings["geometry"] = self.root.geometry()
@@ -625,26 +660,30 @@ class PaceApp:
         self.root.after(400, self._sync_icon)
 
     def _tray_show(self, *_args) -> None:
-        self.root.after(0, self.show_window)
+        self._post_ui(self.show_window)
 
     def _tray_refresh(self, *_args) -> None:
-        self.root.after(0, self.refresh_async)
+        self._post_ui(self.refresh_async)
 
     def _tray_sign_in(self, *_args) -> None:
-        self.root.after(0, self.show_window)
-        self.root.after(0, self.sign_in)
+        self._post_ui(self.show_window)
+        self._post_ui(self.sign_in)
 
     def _tray_open(self, *_args) -> None:
-        self.root.after(0, self.open_grok_bot)
+        self._post_ui(self.open_grok_bot)
 
     def _tray_quit(self, *_args) -> None:
-        self.root.after(0, self.quit)
+        self._post_ui(self.quit)
 
     def _tick(self) -> None:
-        if self.pool is not None:
-            self.pace = compute_pace(self.pool.as_usage(), stale=bool(self.error))
-            self.render()
-        self.root.after(TICK_MS, self._tick)
+        try:
+            if self.pool is not None:
+                self.pace = compute_pace(self.pool.as_usage(), stale=bool(self.error))
+                self.render()
+        except Exception:
+            get_logger().exception("Tick failed")
+        finally:
+            self.root.after(TICK_MS, self._tick)
 
     def refresh_async(self) -> None:
         if self._refreshing:
@@ -681,8 +720,7 @@ class PaceApp:
                 credits = fetch_supergrok()
             except Exception as exc:
                 credits_error = str(exc)
-            self.root.after(
-                0,
+            self._post_ui(
                 lambda: self._on_refresh(
                     sand, sand_error, period, period_error, credits, credits_error
                 ),
@@ -709,13 +747,18 @@ class PaceApp:
         else:
             self.breakdown_error = None
             self.error = sand_error or period_error or credits_error or "Could not load usage"
+            get_logger().warning("Usage refresh failed: %s", self.error)
         if self.pool is not None:
             self.pace = compute_pace(self.pool.as_usage(), stale=self.error is not None)
         self.render()
 
     def _auto_refresh(self) -> None:
-        self.refresh_async()
-        self.root.after(REFRESH_MS, self._auto_refresh)
+        try:
+            self.refresh_async()
+        except Exception:
+            get_logger().exception("Auto refresh failed")
+        finally:
+            self.root.after(REFRESH_MS, self._auto_refresh)
 
     def render(self) -> None:
         pace = self.pace
@@ -843,6 +886,19 @@ class PaceApp:
 
     def _sync_icon(self) -> None:
         small_n, large_n = system_icon_sizes(self.root.winfo_id())
+        if self._icon is not None and self.pace is not None:
+            try:
+                tip = tooltip_text(self.pace)
+                if tip != getattr(self, "_tray_tip", None):
+                    self._icon.title = tip
+                    self._tray_tip = tip
+            except Exception:
+                pass
+        # Rebuilding the icons every 15 s tick is wasted work; only redo it when
+        # the badge itself (or the tray icon appearing) changes.
+        key = (badge_label(self.pace), badge_color(self.pace), small_n, large_n, self._icon is not None)
+        if key == self._icon_key:
+            return
         small = badge_image(self.pace, size=small_n)
         large = badge_image(self.pace, size=large_n)
         tray = badge_image(self.pace, size=max(32, small_n))
@@ -861,10 +917,9 @@ class PaceApp:
         if self._icon is not None:
             try:
                 self._icon.icon = tray
-                if self.pace is not None:
-                    self._icon.title = tooltip_text(self.pace)
             except Exception:
-                pass
+                get_logger().exception("Could not update tray icon")
+        self._icon_key = key
 
     def _apply_taskbar_icons(self, small: object, large: object) -> None:
         import ctypes
@@ -880,11 +935,14 @@ class PaceApp:
             for target in targets:
                 ctypes.windll.user32.SendMessageW(target, 0x0080, 0, h_small)
                 ctypes.windll.user32.SendMessageW(target, 0x0080, 1, h_large)
+            destroy_icon = ctypes.windll.user32.DestroyIcon
+            destroy_icon.argtypes = [ctypes.wintypes.HICON]
+            destroy_icon.restype = ctypes.wintypes.BOOL
             for old in self._hicons:
-                ctypes.windll.user32.DestroyIcon(old)
+                destroy_icon(old)
             self._hicons = [h_small, h_large]
         except Exception:
-            pass
+            get_logger().exception("Could not set taskbar icon")
 
     def run(self) -> None:
         self.root.mainloop()
@@ -924,10 +982,19 @@ def _request_show() -> None:
 
 
 def main() -> None:
+    logger = setup_logging()
     enable_dpi_awareness()
     mutex = _single_instance_mutex()
     if mutex is None:
         _request_show()
         return
     _INSTANCE_HANDLES.append(mutex)
-    PaceApp().run()
+    from grok_bot_pace import __version__
+
+    logger.info("Starting Grok Bot Pace %s (Python %s)", __version__, sys.version.split()[0])
+    try:
+        PaceApp().run()
+    except Exception:
+        logger.exception("Grok Bot Pace stopped with an error")
+        raise
+    logger.info("Grok Bot Pace exited")
