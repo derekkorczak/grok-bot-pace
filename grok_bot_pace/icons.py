@@ -210,13 +210,30 @@ def image_to_hicon(image: Image.Image) -> int:
     if not hbm_color or not bits:
         raise OSError("CreateDIBSection failed")
     ctypes.memmove(bits, bytes(raw), len(raw))
+    # Handles are pointer-sized. Without argtypes/restype ctypes treats them as
+    # 32-bit C ints, so a handle above 0x7FFFFFFF raises OverflowError and the
+    # bitmaps (and the icon) are never freed.
+    gdi32.CreateBitmap.restype = wintypes.HBITMAP
+    gdi32.CreateBitmap.argtypes = [
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.UINT,
+        wintypes.UINT,
+        ctypes.c_void_p,
+    ]
+    gdi32.DeleteObject.restype = wintypes.BOOL
+    gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
     hbm_mask = gdi32.CreateBitmap(width, height, 1, 1, None)
 
     info = ICONINFO(True, 0, 0, hbm_mask, hbm_color)
     user32.CreateIconIndirect.restype = wintypes.HICON
-    hicon = user32.CreateIconIndirect(ctypes.byref(info))
-    gdi32.DeleteObject(hbm_color)
-    gdi32.DeleteObject(hbm_mask)
+    try:
+        hicon = user32.CreateIconIndirect(ctypes.byref(info))
+    finally:
+        # CreateIconIndirect copies the bitmaps, so always release ours.
+        gdi32.DeleteObject(hbm_color)
+        if hbm_mask:
+            gdi32.DeleteObject(hbm_mask)
     if not hicon:
         raise OSError("CreateIconIndirect failed")
     return int(hicon)
